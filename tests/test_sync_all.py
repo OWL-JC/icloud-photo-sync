@@ -660,3 +660,78 @@ def test_headless_notifies_on_failure(monkeypatch):
     assert rc == sync_all.EXIT_FAIL
     assert "subject" in sent, "失败时应当触发通知"
     assert "失败" in sent["subject"]
+
+
+# ------------------------------------------ 结果提示语 / 新增体积显示
+def _collect_logs(monkeypatch):
+    """把日志文字收集到列表，便于断言文案，同时不污染真实 sync.log。"""
+    lines = []
+    monkeypatch.setattr(sync_all, "log",
+                        lambda *a, **k: lines.append(str(a[0]) if a else ""))
+    return lines
+
+
+def test_pure_deletion_with_auto_delete_says_deleted(tmp_path, monkeypatch):
+    """纯删除（无新增）+ 镜像模式：结果须说明是删除，不能误报登录过期。"""
+    lines = _collect_logs(monkeypatch)
+    monkeypatch.setattr(sync_all, "LOGDIR", str(tmp_path / "logs"))
+    (tmp_path / "gone.jpg").write_bytes(b"x" * 10)
+
+    def fake_run(cmd, interactive):
+        os.remove(os.path.join(str(tmp_path), "gone.jpg"))
+        return 1.0, 0
+
+    monkeypatch.setattr(sync_all, "run_icloudpd", fake_run)
+    acc = _acc()
+    acc["auto_delete"] = True
+    assert sync_all.sync_one(acc, _cfg(tmp_path), "full", False) == sync_all.EXIT_OK
+    text = "\n".join(lines)
+    assert "镜像删除 1 个文件" in text
+    assert "登录凭证已过期" not in text
+
+
+def test_pure_deletion_without_auto_delete_says_attention(tmp_path, monkeypatch):
+    """纯删除 + 未开镜像：结果须指向需关注标记，不能误报登录过期。"""
+    lines = _collect_logs(monkeypatch)
+    monkeypatch.setattr(sync_all, "LOGDIR", str(tmp_path / "logs"))
+    (tmp_path / "gone.jpg").write_bytes(b"x" * 10)
+
+    def fake_run(cmd, interactive):
+        os.remove(os.path.join(str(tmp_path), "gone.jpg"))
+        return 1.0, 0
+
+    monkeypatch.setattr(sync_all, "run_icloudpd", fake_run)
+    assert sync_all.sync_one(_acc(), _cfg(tmp_path), "full", False) == sync_all.EXIT_OK
+    text = "\n".join(lines)
+    assert "需关注标记" in text
+    assert "登录凭证已过期" not in text
+
+
+def test_no_change_message_is_neutral(tmp_path, monkeypatch):
+    """完全无变化时，提示语应是中性描述，不再像故障告警。"""
+    lines = _collect_logs(monkeypatch)
+    monkeypatch.setattr(sync_all, "run_icloudpd", lambda c, i: (1.0, 0))
+    assert sync_all.sync_one(_acc(), _cfg(tmp_path), "full", False) == sync_all.EXIT_OK
+    text = "\n".join(lines)
+    assert "本次无变化" in text
+    assert "或登录凭证已过期需重新登录" not in text
+
+
+def test_added_size_never_shows_negative_sign(tmp_path, monkeypatch):
+    """删掉大文件、只加小文件时，新增体积须为正，不能出现 +-70.5MB 这类数字。"""
+    lines = _collect_logs(monkeypatch)
+    monkeypatch.setattr(sync_all, "LOGDIR", str(tmp_path / "logs"))
+    (tmp_path / "big.jpg").write_bytes(b"x" * 100000)
+
+    def fake_run(cmd, interactive):
+        os.remove(os.path.join(str(tmp_path), "big.jpg"))
+        (tmp_path / "small.jpg").write_bytes(b"y" * 10)
+        return 1.0, 0
+
+    monkeypatch.setattr(sync_all, "run_icloudpd", fake_run)
+    acc = _acc()
+    acc["auto_delete"] = True
+    assert sync_all.sync_one(acc, _cfg(tmp_path), "full", False) == sync_all.EXIT_OK
+    text = "\n".join(lines)
+    assert "本次新增1个" in text
+    assert "+-" not in text

@@ -450,9 +450,12 @@ def sync_one(acc, cfg, mode, interactive):
     removed = before_paths - after_paths
     delta = len(added)
 
+    # 新增体积按"真正新增的那些文件"累加，不能用前后总体积相减：
+    # 否则当次删除多于新增时会算出 "+-191.6MB" 这类负的误导数字（2026-11-04 实测）。
+    added_sz = _size_of(directory, added)
     log("[%s] 结束 after=%d文件/%.1fMB 本次新增%d个(+%.1fMB) 消失%d个 耗时%.1f分 退出码%d" %
         (acc["apple_id"], after_n, after_sz / MB, delta,
-         (after_sz - before_sz) / MB, len(removed), elapsed / SEC_PER_MINUTE, code))
+         added_sz / MB, len(removed), elapsed / SEC_PER_MINUTE, code))
 
     # icloudpd 退出码不可信（参数错也返回 0），故以文件集合变化与运行状态共同判定
     if code == -1:
@@ -508,10 +511,19 @@ def sync_one(acc, cfg, mode, interactive):
     if delta > 0:
         log("[%s] 结果：OK，有新照片。" % acc["apple_id"])
         return EXIT_OK
-    if delta == 0:
-        log("[%s] 结果：无新增（可能已最新，或登录凭证已过期需重新登录）。" % acc["apple_id"])
+    # delta == 0 时要区分"什么都没发生"与"只有删除"：
+    # 纯删除的同步曾被写成"可能登录凭证已过期"，属误报（2026-11-04 实测）。
+    if removed:
+        if acc.get("auto_delete"):
+            reason = "已按镜像删除 %d 个文件" % len(removed)
+        else:
+            reason = "检测到 %d 个文件消失（已记录需关注标记）" % len(removed)
+        log("[%s] 结果：本次无新增照片，%s，同步正常结束。" % (acc["apple_id"], reason))
         return EXIT_OK
-    return EXIT_FAIL
+    log("[%s] 结果：本次无变化（可能已是最新；若长期无新增，请检查登录凭证是否过期）。"
+        % acc["apple_id"])
+    # delta 是集合长度，不可能为负；此处统一按成功返回
+    return EXIT_OK
 
 
 def do_login(acc, cfg):
