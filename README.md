@@ -89,8 +89,15 @@ Exit codes (for schedulers and CI):
 | `0`  | Success — new photos downloaded, or already up to date |
 | `1`  | Sync failed — no accounts, unknown account name, `icloudpd` missing/timeout/error, or directory statistics failing (folder missing / no permission) |
 | `2`  | Usage error — e.g. `--accounts` with no value |
-> Nothing is ever deleted from disk by this tool; a non-zero exit means the sync
-did not complete, not that photos were removed.
+| `3`  | **Login expired** — `icloudpd` returned non-zero with no file changes; manual sign-in required |
+> By default nothing is deleted from disk. If `auto_delete = true` is set in
+`[settings]`, photos removed from iCloud are mirrored (deleted locally) too.
+A non-zero exit means the sync did not complete, not that photos were removed.
+
+**When login expires**: run `python sync_all.py --sync` at the computer. The
+tool prints a clear sign-in hint; in a terminal it asks whether to log in now,
+and after sign-in automatically re-runs the sync. Scheduled tasks never wait
+for input — they log the hint and exit with code `3`.
 
 ## Configuration (`config.ini`)
 
@@ -174,11 +181,12 @@ Two example workflows ship in `.github/workflows/`:
 ## Caveats
 
 - **`icloudpd`'s own exit code is not reliable**: it may return `0` even on bad
-  arguments. This tool therefore judges success by the file count plus the
-  process run status, and reports its own exit codes (`0`/`1`/`2`) — see
-  [Background modes](#background-scheduled-modes).
-- **Credentials expire** (usually weeks to months). When sync reports "no new
-  files", re-run menu option `1` to log in again.
+  arguments (the tool logs the raw error and warns). But a **non-zero** code is
+  always a failure — never silently reported as "no new photos". Own exit codes:
+  `0`/`1`/`2`/`3`.
+- **Credentials expire** (usually weeks to months). On expiry the log prints an
+  explicit sign-in hint; an interactive run offers to log in immediately, while
+  scheduled tasks log the hint and exit with code `3` without waiting for input.
 - **`--folder-structure` must be a single brace block**: `"{:%Y/%m}"`, not
   `"{:%Y}/{:%m}"`.
 - **`--auto-delete` (mirror phone deletions to disk) is opt-in** — set

@@ -735,3 +735,159 @@ def test_added_size_never_shows_negative_sign(tmp_path, monkeypatch):
     text = "\n".join(lines)
     assert "本次新增1个" in text
     assert "+-" not in text
+
+
+# ------------------------------------------ 登录失效：不再静默当成"没新照片"
+def _fake_dropout(monkeypatch, code=1, output=""):
+    """模拟 icloudpd 掉线：非零退出码 + 指定的报错输出。"""
+    monkeypatch.setattr(sync_all, "run_icloudpd", lambda c, i: (1.0, code))
+    monkeypatch.setattr(sync_all, "LAST_ICLOUDPD_OUTPUT", output)
+
+
+def test_dropout_is_not_reported_as_success(tmp_path, monkeypatch):
+    """退出码 1 + 认证报错：必须判为需要登录，不能写成"无变化/成功"。"""
+    lines = _collect_logs(monkeypatch)
+    _fake_dropout(monkeypatch, 1, "Two-factor authentication required")
+    rc = sync_all.sync_one(_acc(), _cfg(tmp_path), "full", False)
+    assert rc == sync_all.EXIT_NEED_LOGIN
+    text = "\n".join(lines)
+    assert "重新登录" in text
+    assert "--menu" in text
+    assert "Two-factor authentication required" in text
+    assert "本次无变化" not in text
+
+
+def test_dropout_without_output_still_needs_login(tmp_path, monkeypatch):
+    """11/24、11/25 实测情形：退出码 1、无输出、零变化，也要提示登录。"""
+    lines = _collect_logs(monkeypatch)
+    _fake_dropout(monkeypatch, 1, "")
+    rc = sync_all.sync_one(_acc(), _cfg(tmp_path), "full", False)
+    assert rc == sync_all.EXIT_NEED_LOGIN
+    assert "重新登录" in "\n".join(lines)
+
+
+def test_plain_network_failure_is_not_labeled_login(tmp_path, monkeypatch):
+    """有部分下载 + 纯网络报错：按普通失败处理，不冒充登录过期。"""
+    lines = _collect_logs(monkeypatch)
+    monkeypatch.setattr(sync_all, "LAST_ICLOUDPD_OUTPUT", "Network unreachable")
+
+    def fake_run(cmd, interactive):
+        (tmp_path / "new.jpg").write_bytes(b"x" * 10)
+        return 1.0, 1
+
+    monkeypatch.setattr(sync_all, "run_icloudpd", fake_run)
+    rc = sync_all.sync_one(_acc(), _cfg(tmp_path), "full", False)
+    assert rc == sync_all.EXIT_FAIL
+    text = "\n".join(lines)
+    assert "退出码 1" in text
+    assert "重新登录" not in text
+
+
+def test_auth_words_in_successful_output_are_ignored(tmp_path, monkeypatch):
+    """退出码 0 时，输出里出现"logged in"之类字样也不能误判成掉线。"""
+    _collect_logs(monkeypatch)
+    monkeypatch.setattr(sync_all, "LAST_ICLOUDPD_OUTPUT", "Successfully logged in")
+    monkeypatch.setattr(sync_all, "run_icloudpd", lambda c, i: (1.0, 0))
+    assert sync_all.sync_one(_acc(), _cfg(tmp_path), "full", False) == sync_all.EXIT_OK
+
+
+def test_interactive_dropout_offers_login_and_retries(tmp_path, monkeypatch):
+    """手动运行时掉线：询问并直接重新登录，然后自动补跑一次同步。"""
+    lines = _collect_logs(monkeypatch)
+    calls = {"run": 0, "login": 0}
+    monkeypatch.setattr(sync_all, "LAST_ICLOUDPD_OUTPUT", "session expired")
+
+    def fake_run(cmd, interactive):
+        calls["run"] += 1
+        return 1.0, 1 if calls["run"] == 1 else 0
+
+    monkeypatch.setattr(sync_all, "run_icloudpd", fake_run)
+    monkeypatch.setattr(sync_all, "ask", lambda p="": "y")
+    monkeypatch.setattr(sync_all, "do_login",
+                        lambda a, c: calls.update(login=calls["login"] + 1))
+    rc = sync_all.sync_one(_acc(), _cfg(tmp_path), "full", True)
+    assert rc == sync_all.EXIT_OK
+    assert calls["login"] == 1
+    assert calls["run"] == 2
+    assert "登录完成，自动重新同步一次" in "\n".join(lines)
+
+
+def test_headless_dropout_returns_need_login_and_notifies(tmp_path, monkeypatch):
+    """定时任务里掉线：退出码为 3，通知邮件写明"需要重新登录"。"""
+    import configparser
+    cfg = configparser.ConfigParser()
+    cfg.add_section("settings")
+    cfg["settings"]["backup_root"] = str(tmp_path)
+    cfg.add_section("account_a")
+    cfg["account_a"]["apple_id"] = "a@b.com"
+    monkeypatch.setattr(sync_all, "load_config", lambda: cfg)
+    monkeypatch.setattr(
+        sync_all, "get_accounts",
+        lambda c: [{"id": "account_a", "apple_id": "a@b.com",
+                    "folder": "", "auto_delete": False}])
+    monkeypatch.setattr(sync_all, "sync_one",
+                        lambda *a, **k: sync_all.EXIT_NEED_LOGIN)
+    monkeypatch.setattr(sync_all, "check_disk_space", lambda *a, **k: (99.0, 100.0))
+    monkeypatch.setattr(sync_all, "log", lambda *a, **k: None)
+    sent = {}
+
+    def fake_send(subject, body, c):
+        sent["subject"] = subject
+        sent["body"] = body
+        return True
+
+    monkeypatch.setattr(sync_all, "send_notify", fake_send)
+    assert sync_all.headless("incremental", None) == sync_all.EXIT_NEED_LOGIN
+    assert "重新登录" in sent["subject"]
+    assert "--menu" in sent["body"]
+
+
+def test_main_offers_login_when_user_at_terminal(monkeypatch):
+    """有人在电脑前跑 --sync：掉线时直接引导登录并自动重跑，不静默退出。"""
+    import sys
+    calls = {"login": 0, "headless": 0}
+    monkeypatch.setattr(sys, "argv", ["sync_all.py", "--sync"])
+    monkeypatch.setattr(sync_all, "_user_at_terminal", lambda: True)
+    monkeypatch.setattr(sync_all, "ask", lambda p="": "y")
+    monkeypatch.setattr(sync_all, "load_config", lambda: {})
+    monkeypatch.setattr(sync_all, "get_accounts",
+                        lambda c: [{"apple_id": "a@b.com", "folder": ""}])
+    monkeypatch.setattr(sync_all, "do_login",
+                        lambda a, c: calls.update(login=calls["login"] + 1))
+    monkeypatch.setattr(sync_all, "log", lambda *a, **k: None)
+
+    def fake_headless(mode, accounts):
+        calls["headless"] += 1
+        return (sync_all.EXIT_NEED_LOGIN if calls["headless"] == 1
+                else sync_all.EXIT_OK)
+
+    monkeypatch.setattr(sync_all, "headless", fake_headless)
+    with pytest.raises(SystemExit) as exc:
+        sync_all.main()
+    assert exc.value.code == sync_all.EXIT_OK
+    assert calls["login"] == 1
+    assert calls["headless"] == 2
+
+
+def test_main_does_not_prompt_when_no_terminal(monkeypatch):
+    """定时任务无终端：只以非零退出码结束，绝不等待输入卡住。"""
+    import sys
+    monkeypatch.setattr(sys, "argv", ["sync_all.py", "--sync"])
+    monkeypatch.setattr(sync_all, "_user_at_terminal", lambda: False)
+    monkeypatch.setattr(sync_all, "headless",
+                        lambda m, a: sync_all.EXIT_NEED_LOGIN)
+    monkeypatch.setattr(sync_all, "ask",
+                        lambda p="": pytest.fail("定时任务不应等待输入"))
+    with pytest.raises(SystemExit) as exc:
+        sync_all.main()
+    assert exc.value.code == sync_all.EXIT_NEED_LOGIN
+
+
+def test_zero_exit_with_internal_error_is_warned(tmp_path, monkeypatch):
+    """实测：参数错也返回 0，只在输出里报错；日志必须让人看见。"""
+    lines = _collect_logs(monkeypatch)
+    monkeypatch.setattr(sync_all, "LAST_ICLOUDPD_OUTPUT",
+                        "unrecognized arguments: --bad-flag\r\n")
+    monkeypatch.setattr(sync_all, "run_icloudpd", lambda c, i: (1.0, 0))
+    assert sync_all.sync_one(_acc(), _cfg(tmp_path), "full", False) == sync_all.EXIT_OK
+    assert "输出里有错误提示" in "\n".join(lines)

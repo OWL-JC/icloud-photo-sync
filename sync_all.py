@@ -99,6 +99,18 @@ MB = 1024.0 * 1024.0
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_USAGE = 2
+EXIT_NEED_LOGIN = 3          # 登录状态失效，需要人工重新登录（区别于普通失败）
+
+# icloudpd 认证失效时常见的提示词；只在它返回非零退出码时才用来判断
+AUTH_FAILURE_HINTS = (
+    "two-factor", "2fa", "two factor", "authentication", "authenticate",
+    "re-authenticate", "reauthenticate", "session expired", "session invalid",
+    "invalid credentials", "not logged in", "log in again", "login required",
+    "unauthorized", "verification code", "verify your", "password",
+    "验证码", "登录", "密码", "凭证", "认证", "失效", "过期",
+)
+OUTPUT_LOG_LINES = 12        # 失败时把 icloudpd 输出末尾多少行写进日志
+LAST_ICLOUDPD_OUTPUT = ""    # 最近一次 icloudpd 的输出（后台模式捕获；交互模式为空）
 
 HEADER_WIDTH = 56            # 日志/菜单前后分隔线宽度
 SEC_PER_MINUTE = 60.0        # 秒 → 分 的换算系数
@@ -332,16 +344,59 @@ def _size_of(root, paths):
     return total
 
 
+def _decode_output(data):
+    """把 icloudpd 的字节输出安全转成文字（Windows 下可能是 UTF-8 或 GBK）。"""
+    if not data:
+        return ""
+    if isinstance(data, str):
+        return data
+    for enc in ("utf-8", "gbk"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _looks_like_auth_failure(output):
+    """输出里是否出现登录/认证失效的提示词。"""
+    low = (output or "").lower()
+    return any(h in low for h in AUTH_FAILURE_HINTS)
+
+
+def _login_hint(apple_id):
+    """打印醒目的重新登录指引；定时任务里也能从日志看到。"""
+    script = os.path.abspath(__file__)
+    log("=" * HEADER_WIDTH)
+    log("[%s] 注意：登录状态已失效或未登录，本次同步未完成。" % apple_id)
+    log("请在电脑前手动运行下面这条命令，打开菜单后选 1 重新登录：")
+    log('    "%s" "%s" --menu' % (sys.executable, script))
+    log("按提示输入 Apple ID 密码与手机验证码；登录成功后，")
+    log("再选 5 立即同步一次，掉线期间漏掉的照片会自动补齐。")
+    log("（若上方显示的是网络错误，检查网络后直接重跑同步即可。）")
+    log("=" * HEADER_WIDTH)
+
+
 def run_icloudpd(cmd, interactive):
+    """运行 icloudpd，返回 (耗时秒, 退出码)。
+
+    后台模式捕获输出存入 LAST_ICLOUDPD_OUTPUT，用于判断登录失效；
+    交互模式保持输出直达控制台，让用户能输入密码和验证码。
+    """
+    global LAST_ICLOUDPD_OUTPUT
+    LAST_ICLOUDPD_OUTPUT = ""
     t0 = time.time()
     code = 0
     try:
         if interactive:
             code = subprocess.call(cmd)
         else:
-            # 后台运行：断开输入，避免长时间卡在登录提示；超时报错
-            code = subprocess.call(cmd, stdin=subprocess.DEVNULL,
-                                   timeout=HEADLESS_TIMEOUT_SEC)
+            # 断开输入避免卡在登录提示；捕获输出便于排障；超时报错
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=HEADLESS_TIMEOUT_SEC)
+            code = r.returncode
+            LAST_ICLOUDPD_OUTPUT = _decode_output(r.stdout)
     except subprocess.TimeoutExpired:
         log("超时（>%d秒）被强制结束，请检查网络或缩小范围后重试。" % HEADLESS_TIMEOUT_SEC)
         code = -1
@@ -415,8 +470,8 @@ def _removed_signature(removed):
     return hashlib.md5("\n".join(sorted(removed)).encode("utf-8")).hexdigest()
 
 
-def sync_one(acc, cfg, mode, interactive):
-    """同步单个账号，返回 EXIT_OK / EXIT_FAIL。"""
+def sync_one(acc, cfg, mode, interactive, _retried=False):
+    """同步单个账号，返回 EXIT_OK / EXIT_FAIL / EXIT_NEED_LOGIN。"""
     s = cfg["settings"]
     directory = account_directory(s, acc)
     os.makedirs(directory, exist_ok=True)
@@ -457,12 +512,48 @@ def sync_one(acc, cfg, mode, interactive):
         (acc["apple_id"], after_n, after_sz / MB, delta,
          added_sz / MB, len(removed), elapsed / SEC_PER_MINUTE, code))
 
-    # icloudpd 退出码不可信（参数错也返回 0），故以文件集合变化与运行状态共同判定
+    # icloudpd 退出码 0 不可信（参数错也返回 0），故还要结合文件集合变化判定；
+    # 但退出码非 0 一定说明它自己没跑成，绝不能再当成"没新照片"静默成功
+    # （2026-11-24/25 登录失效时返回 1，却被记成"成功=1 失败=0"）。
     if code == -1:
         # 找不到 icloudpd、超时或运行异常
         log("[%s] 结果：失败（icloudpd 运行异常，请检查 tool 路径、网络与登录凭证）。"
             % acc["apple_id"])
         return EXIT_FAIL
+    if code != 0:
+        output = LAST_ICLOUDPD_OUTPUT
+        tail = "\n".join((output or "").splitlines()[-OUTPUT_LOG_LINES:]).strip()
+        if tail:
+            log("[%s] icloudpd 输出（末尾 %d 行）：\n%s"
+                % (acc["apple_id"], OUTPUT_LOG_LINES, tail))
+        else:
+            log("[%s] icloudpd 未给出错误说明（退出码 %d）。"
+                % (acc["apple_id"], code))
+        # 提示词命中，或"非零退出码且完全没有任何文件变化"＝明显没干活，
+        # 都按"需要重新登录"处理；其余非零按普通失败处理。
+        need_login = (_looks_like_auth_failure(output)
+                      or (delta == 0 and not removed))
+        if need_login:
+            _login_hint(acc["apple_id"])
+            if interactive and not _retried:
+                ans = ask("[%s] 是否现在重新登录？[y/N] " % acc["apple_id"])
+                if ans.strip().lower() in ("y", "yes", "是"):
+                    do_login(acc, cfg)
+                    log("[%s] 登录完成，自动重新同步一次..." % acc["apple_id"])
+                    return sync_one(acc, cfg, mode, interactive, _retried=True)
+            return EXIT_NEED_LOGIN
+        log("[%s] 结果：失败（icloudpd 退出码 %d，请查看上方输出）。"
+            % (acc["apple_id"], code))
+        return EXIT_FAIL
+    if code == 0 and LAST_ICLOUDPD_OUTPUT:
+        # 实测：icloudpd 参数错误也返回 0，只在输出里写 "unrecognized arguments"。
+        # 这类明确错误必须让人看见，但不必改判成败，避免误伤正常同步。
+        low = LAST_ICLOUDPD_OUTPUT.lower()
+        if ("unrecognized arguments" in low
+                or "traceback (most recent call last)" in low):
+            log("[%s] 警告：icloudpd 返回成功码，但输出里有错误提示：\n%s"
+                % (acc["apple_id"],
+                   "\n".join(LAST_ICLOUDPD_OUTPUT.splitlines()[-OUTPUT_LOG_LINES:])))
     # 文件消失不再自动判定失败：备份目录被手动改动 / 清理时，交由用户自己决定。
     # 但会写一个"需关注"标记（logs/NEEDS_ATTENTION.flag），供通知/人工排查读取；
     # 同一批消失文件只提示一次，直到出现不同的新一批消失（第二次触发）才再提示。
@@ -559,24 +650,37 @@ def headless(mode, accounts_arg):
     log("=" * HEADER_WIDTH)
     log("后台同步开始  模式=%s  账号数=%d" % (mode, len(sel)))
     failed = 0
+    need_login = False
     failed_ids = []
     for acc in sel:
-        if sync_one(acc, cfg, mode, interactive=False) != EXIT_OK:
+        rc = sync_one(acc, cfg, mode, interactive=False)
+        if rc != EXIT_OK:
             failed += 1
             failed_ids.append(acc["apple_id"])
+            if rc == EXIT_NEED_LOGIN:
+                need_login = True
     free_gb, _ = check_disk_space(cfg["settings"])
     log("后台同步结束  成功=%d  失败=%d" % (len(sel) - failed, failed))
     log("=" * HEADER_WIDTH)
     if failed:
         detail = "失败账号：%s" % "、".join(failed_ids)
+        if need_login:
+            detail += "；原因：登录状态失效，需要人工重新登录"
         if free_gb is not None and free_gb < DISK_WARN_FREE_GB:
             detail += "；磁盘剩余 %.1f GB（低于阈值 %.0f GB）" % (free_gb, DISK_WARN_FREE_GB)
-        send_notify(
-            "[iCloud照片同步失败] %s" % datetime.datetime.now().strftime("%Y-%m-%d"),
-            "iCloud 照片同步于 %s 失败。\n%s\n\n最近日志：\n%s"
-            % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-               detail, _log_tail(50)),
-            cfg)
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        subject = ("[iCloud照片同步] 需要重新登录" if need_login else
+                   "[iCloud照片同步失败] %s" % now[:10])
+        body = "iCloud 照片同步于 %s 失败。\n%s\n" % (now, detail)
+        if need_login:
+            body += ("\n处理方法：在电脑上运行\n    \"%s\" \"%s\" --menu\n"
+                     "选 1 重新登录（输入密码和手机验证码），再选 5 同步一次。\n"
+                     % (sys.executable, os.path.abspath(__file__)))
+        body += "\n最近日志：\n%s" % _log_tail(50)
+        send_notify(subject, body, cfg)
+    if need_login:
+        # 定时任务据此显示失败，且有人在终端前时 main() 会直接引导登录
+        return EXIT_NEED_LOGIN
     return EXIT_FAIL if failed else EXIT_OK
 
 
@@ -973,6 +1077,14 @@ def main_menu():
             print("请输入 1-8。")
 
 
+def _user_at_terminal():
+    """是否在有人操作的终端里（定时任务没有终端，绝不能等待输入）。"""
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="sync_all.py",
@@ -991,11 +1103,22 @@ def main():
 
     if args.redact_log:
         sys.exit(redact_log())
-    if args.sync:
-        sys.exit(headless("incremental", None))
-    if args.full:
+    if args.sync or args.full:
+        mode = "incremental" if args.sync else "full"
+        accounts = args.accounts if args.full else None
         # --accounts 缺值：argparse 会直接报错并退出（退出码 2），杜绝静默全量
-        sys.exit(headless("full", args.accounts))
+        rc = headless(mode, accounts)
+        if rc == EXIT_NEED_LOGIN and _user_at_terminal():
+            # 有人在电脑前：直接引导重新登录，不要让人自己翻菜单找登录入口。
+            # 定时任务没有终端，不会走到这里，也就不会卡在等待输入。
+            ans = ask("\n检测到登录状态失效。是否现在重新登录？[y/N] ")
+            if ans.strip().lower() in ("y", "yes", "是"):
+                cfg = load_config()
+                for acc in get_accounts(cfg):
+                    do_login(acc, cfg)
+                log("登录完成，自动重新同步一次...")
+                rc = headless(mode, accounts)
+        sys.exit(rc)
     main_menu()
     sys.exit(EXIT_OK)
 
